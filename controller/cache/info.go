@@ -3,6 +3,8 @@ package cache
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -493,6 +495,68 @@ func populateListenerSetInfo(un *unstructured.Unstructured, res *ResourceInfo) {
 	res.NetworkingInfo = &v1alpha1.ResourceNetworkingInfo{TargetRefs: targets, ExternalURLs: urls}
 }
 
+// generateHTTPRouteURLs returns a link for every concrete hostname of an HTTPRoute combined with
+// every path that a plain browser request can reach.
+func generateHTTPRouteURLs(un *unstructured.Unstructured) []string {
+	hostnames, _, err := unstructured.NestedStringSlice(un.Object, "spec", "hostnames")
+	if err != nil {
+		log.Warnf("Failed to get hostnames for HTTPRoute %s/%s: %v", un.GetNamespace(), un.GetName(), err)
+		return nil
+	}
+
+	paths := make(map[string]bool)
+	rules, _, _ := unstructured.NestedSlice(un.Object, "spec", "rules")
+	for _, rule := range rules {
+		ruleMap, ok := rule.(map[string]any)
+		if !ok {
+			continue
+		}
+		matches, _, _ := unstructured.NestedSlice(ruleMap, "matches")
+		if len(matches) == 0 {
+			// A rule without matches matches every request
+			paths[""] = true
+		}
+		for _, match := range matches {
+			matchMap, ok := match.(map[string]any)
+			if !ok {
+				continue
+			}
+			// Opening a link is a GET without custom headers or query parameters to a literal path
+			method, _, _ := unstructured.NestedString(matchMap, "method")
+			headers, _, _ := unstructured.NestedSlice(matchMap, "headers")
+			queryParams, _, _ := unstructured.NestedSlice(matchMap, "queryParams")
+			pathType, _, _ := unstructured.NestedString(matchMap, "path", "type")
+			if (method != "" && method != "GET") || len(headers) > 0 || len(queryParams) > 0 || pathType == "RegularExpression" {
+				continue
+			}
+			path, _, _ := unstructured.NestedString(matchMap, "path", "value")
+			if path == "/" {
+				path = ""
+			}
+			paths[path] = true
+		}
+	}
+
+	urlsSet := make(map[string]bool)
+	for _, hostname := range hostnames {
+		// Wildcard hostnames do not name a host that can be opened
+		if hostname == "" || strings.HasPrefix(hostname, "*") {
+			continue
+		}
+		for path := range paths {
+			// The scheme is decided by the listener of the parent Gateway or ListenerSet, which may live in
+			// another namespace or Application and is not available here, so the common case is assumed.
+			urlStr := (&url.URL{Scheme: "https", Host: hostname, Path: path}).String()
+			if err := settings.ValidateExternalURL(urlStr); err != nil {
+				log.Warnf("Invalid URL generated for HTTPRoute %s/%s: %s", un.GetNamespace(), un.GetName(), urlStr)
+				continue
+			}
+			urlsSet[urlStr] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(urlsSet))
+}
+
 func populateGatewayAPIRouteInfo(un *unstructured.Unstructured, res *ResourceInfo) {
 	targetsMap := make(map[v1alpha1.ResourceRef]bool)
 
@@ -601,6 +665,9 @@ func populateGatewayAPIRouteInfo(un *unstructured.Unstructured, res *ResourceInf
 	var urls []string
 	if res.NetworkingInfo != nil {
 		urls = res.NetworkingInfo.ExternalURLs
+	}
+	if un.GetKind() == "HTTPRoute" && defaultLinksEnabled(un) {
+		urls = append(urls, generateHTTPRouteURLs(un)...)
 	}
 
 	res.NetworkingInfo = &v1alpha1.ResourceNetworkingInfo{

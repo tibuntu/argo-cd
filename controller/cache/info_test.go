@@ -1545,6 +1545,127 @@ func TestGetGRPCRoute(t *testing.T) {
 	})
 }
 
+func TestGetHTTPRouteExternalURLs(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations string
+		spec        string
+		want        []string
+	}{
+		{
+			name: "hostname with a rule that matches everything",
+			spec: `
+  hostnames: [app.example.com]
+  rules:
+  - backendRefs:
+    - name: svc`,
+			want: []string{"https://app.example.com"},
+		},
+		{
+			name: "every concrete hostname and path gets a link",
+			spec: `
+  hostnames: [a.example.com, b.example.com]
+  rules:
+  - matches:
+    - path: {type: PathPrefix, value: /}
+    - path: {type: Exact, value: /api}
+  - matches:
+    - path: {value: /api}
+    - path: {value: /with space}`,
+			want: []string{
+				"https://a.example.com", "https://a.example.com/api", "https://a.example.com/with%20space",
+				"https://b.example.com", "https://b.example.com/api", "https://b.example.com/with%20space",
+			},
+		},
+		{
+			name: "wildcard hostnames are not concrete URLs",
+			spec: `
+  hostnames: ["*.example.com", app.example.com]
+  rules:
+  - {}`,
+			want: []string{"https://app.example.com"},
+		},
+		{
+			name: "matches a plain browser request cannot satisfy are skipped",
+			spec: `
+  hostnames: [app.example.com]
+  rules:
+  - matches:
+    - path: {value: /submit}
+      method: POST
+    - path: {type: RegularExpression, value: "/v[0-9]+"}
+    - path: {value: /canary}
+      headers:
+      - {name: x-canary, value: "true"}
+    - path: {value: /search}
+      queryParams:
+      - {name: q, value: argo}
+    - path: {value: /status}
+      method: GET`,
+			want: []string{"https://app.example.com/status"},
+		},
+		{
+			name: "no hostnames means the hostname is only known to the parent",
+			spec: `
+  rules:
+  - {}`,
+		},
+		{
+			name: "no rules means nothing is routed",
+			spec: `
+  hostnames: [app.example.com]`,
+		},
+		{
+			name: "ignore-default-links keeps only the annotated link",
+			annotations: `
+    link.argocd.argoproj.io/external-link: https://custom.example.com
+    argocd.argoproj.io/ignore-default-links: "true"`,
+			spec: `
+  hostnames: [app.example.com]
+  rules:
+  - {}`,
+			want: []string{"https://custom.example.com"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := strToUnstructured(`
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: route
+  namespace: default
+  annotations:` + tt.annotations + `
+spec:
+  parentRefs:
+  - name: example-gateway` + tt.spec)
+			info := &ResourceInfo{}
+			populateNodeInfo(route, info, []string{})
+			require.NotNil(t, info.NetworkingInfo)
+			assert.Equal(t, tt.want, info.NetworkingInfo.ExternalURLs)
+		})
+	}
+}
+
+func TestGetGRPCRouteHasNoExternalURLs(t *testing.T) {
+	route := strToUnstructured(`
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: grpc-route
+  namespace: default
+spec:
+  hostnames: [grpc.example.com]
+  rules:
+  - backendRefs:
+    - name: grpc-service
+`)
+	info := &ResourceInfo{}
+	populateNodeInfo(route, info, []string{})
+	require.NotNil(t, info.NetworkingInfo)
+	assert.Empty(t, info.NetworkingInfo.ExternalURLs)
+}
+
 func TestGetListenerSetInfo(t *testing.T) {
 	listenerSet := strToUnstructured(`
 apiVersion: gateway.networking.k8s.io/v1
